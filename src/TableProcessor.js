@@ -12,11 +12,72 @@ const hasExplicitPageBreak = cell => {
 };
 
 class TableProcessor {
-	constructor(tableNode, breakableBlocks = new Set(), splitRowSpanGroups = new Set()) {
+	constructor(tableNode, breakableBlocks = new Set(), splitRowSpanGroups = new Set(), liftedPageBreaks = new Set()) {
 		this.tableNode = tableNode;
 		this.breakableBlocks = breakableBlocks;
 		this.splitRowSpanGroups = splitRowSpanGroups;
+		this.liftedPageBreaks = liftedPageBreaks;
+		this.rowPageBreaks = new Map();
 		this._isCurrentRowUnbreakable = false;
+	}
+
+	// Move callback breaks to the row boundary, or before the table for its header group.
+	// An explicit pageBreak must still be handled by the individual cell.
+	liftPageBreaks() {
+		const { table } = this.tableNode;
+		const firstRows = this.getRowsWithoutPageBreak(table) || (table.dontBreakRows ? 1 : 0);
+		const lift = (index, nodes) => {
+			if (nodes.length && nodes.every(node => node.pageBreakCalculated && node.pageBreak === 'before')) {
+				this.rowPageBreaks.set(index, nodes[0]);
+				nodes.forEach(node => this.liftedPageBreaks.add(node));
+			}
+		};
+
+		if (firstRows) {
+			lift(0, this.getFirstBlockPageBreaks(table));
+		}
+		if (table.dontBreakRows) {
+			for (let i = firstRows; i < table.body.length; i++) {
+				lift(i, table.body[i].flatMap(cell => this.getPageBreaks(cell, true)));
+			}
+		}
+	}
+
+	// Only the first item of a stack or list can start a row. Any column can.
+	getPageBreaks(node, onlyAtTop) {
+		if (!node || typeof node !== 'object') {
+			return [];
+		}
+		let breaks;
+		if (node.table && onlyAtTop) {
+			breaks = this.getFirstBlockPageBreaks(node.table);
+		} else {
+			const items = node.stack || node.ul || node.ol || [];
+			const children = node.columns || node.table?.body.flat() || (onlyAtTop ? items.slice(0, 1) : items);
+			breaks = children.flatMap(child => this.getPageBreaks(child, onlyAtTop));
+		}
+		return this.cellHasPageBreak(node) ? [node, ...breaks] : breaks;
+	}
+
+	// A header cannot be split, even by a break partway through a cell.
+	getFirstBlockPageBreaks(table) {
+		const headerRows = isPositiveInteger(table.headerRows) ? table.headerRows : 0;
+		return table.body.slice(0, this.getRowsWithoutPageBreak(table) || 1)
+			.flatMap((row, i) => row.flatMap(cell => this.getPageBreaks(cell, i >= headerRows)));
+	}
+
+	getRowsWithoutPageBreak(table) {
+		const { headerRows, keepWithHeaderRows } = table;
+		if (!isPositiveInteger(headerRows)) {
+			return 0;
+		}
+
+		const keepRows = isPositiveInteger(keepWithHeaderRows) && !this.breakableBlocks.has(table);
+		return keepRows ? headerRows + keepWithHeaderRows : headerRows;
+	}
+
+	cellHasPageBreak(cell) {
+		return hasExplicitPageBreak(cell) && !this.liftedPageBreaks.has(cell);
 	}
 
 	beginTable(writer) {
@@ -127,13 +188,7 @@ class TableProcessor {
 				throw new Error(`Too few rows in the table. Property headerRows requires at least ${this.headerRows}, contains only ${tableNode.table.body.length}`);
 			}
 
-			this.rowsWithoutPageBreak = this.headerRows;
-
-			const keepWithHeaderRows = tableNode.table.keepWithHeaderRows;
-
-			if (isPositiveInteger(keepWithHeaderRows) && !this.breakableBlocks.has(tableNode.table)) {
-				this.rowsWithoutPageBreak += keepWithHeaderRows;
-			}
+			this.rowsWithoutPageBreak = this.getRowsWithoutPageBreak(tableNode.table);
 		}
 
 		this.dontBreakRows = !!tableNode.table.dontBreakRows && !this.breakableBlocks.has(tableNode.table.body[0]);
@@ -201,11 +256,13 @@ class TableProcessor {
 
 		this.rowTopPageY = writer.context().y + this.rowPaddingTop;
 
-		const rowHasPageBreak = row.some(hasExplicitPageBreak);
+		const rowHasPageBreak = row.some(cell => this.cellHasPageBreak(cell));
 		if (this.dontBreakRows && rowHasPageBreak) {
 			writer.checkUnbreakableOverflow(true);
 		}
-		this._isCurrentRowUnbreakable = this.dontBreakRows && rowIndex > 0 && !rowHasPageBreak &&
+		// A row moved away from the start of its row span shares no coordinates with it.
+		const leavesRowSpan = this.rowPageBreaks.has(rowIndex) && row.some(cell => cell._rowSpanCurrentOffset);
+		this._isCurrentRowUnbreakable = this.dontBreakRows && rowIndex > 0 && !rowHasPageBreak && !leavesRowSpan &&
 			(!this.unbreakableRowSpanGroup || rowIndex === this.unbreakableRowSpanGroup.firstRow) &&
 			!this.endsSpanBelow(row, writer);
 
@@ -216,6 +273,12 @@ class TableProcessor {
 		this.reservedAtBottom = this.bottomLineWidth + this.rowPaddingBottom;
 
 		writer.context().availableHeight -= this.reservedAtBottom;
+
+		// A row moved by its own page break continues the table, so it draws the border above itself.
+		this.rowStartsPage = rowIndex > 0 && this.rowPageBreaks.has(rowIndex) && !this.headerRows;
+		if (this.rowStartsPage) {
+			writer.context().moveDown(this.topLineWidth);
+		}
 
 		writer.context().moveDown(this.rowPaddingTop);
 	}
@@ -438,9 +501,10 @@ class TableProcessor {
 				let lastRow = firstRow;
 				let hasPageBreak = false;
 				for (let i = firstRow; i <= lastRow; i++) {
+					hasPageBreak = hasPageBreak || (i > firstRow && this.rowPageBreaks.has(i));
 					body[i].forEach(cell => {
 						lastRow = Math.max(lastRow, i + (cell.rowSpan || 1) - 1);
-						hasPageBreak = hasPageBreak || hasExplicitPageBreak(cell);
+						hasPageBreak = hasPageBreak || this.cellHasPageBreak(cell);
 					});
 				}
 				const group = { firstRow, lastRow, hasPageBreak };
@@ -586,7 +650,7 @@ class TableProcessor {
 		}
 		for (let yi = (skipOrphanePadding ? 1 : 0), yl = ys.length; yi < yl; yi++) {
 			let willBreak = yi < ys.length - 1;
-			let rowBreakWithoutHeader = (yi > 0 && !this.headerRows);
+			let rowBreakWithoutHeader = (yi > 0 && !this.headerRows) || this.rowStartsPage;
 			let hzLineOffset = rowBreakWithoutHeader ? 0 : this.topLineWidth;
 			let y1 = ys[yi].y0;
 			let y2 = ys[yi].y1;
@@ -609,7 +673,7 @@ class TableProcessor {
 				this.drawHorizontalLine(rowIndex + 1, writer, y2, !pageBreaks[yi].byHeight);
 			}
 			if (rowBreakWithoutHeader && this.layout.hLineWhenBroken !== false) {
-				this.drawHorizontalLine(rowIndex, writer, y1, !pageBreaks[yi - 1].byHeight);
+				this.drawHorizontalLine(rowIndex, writer, y1, !pageBreaks[yi - 1]?.byHeight);
 			}
 
 			let alignmentBottomPosition;

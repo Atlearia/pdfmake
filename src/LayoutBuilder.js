@@ -39,6 +39,7 @@ class LayoutBuilder {
 		this.contentNodes = [];
 		this.breakableBlocks = new Set();
 		this.splitRowSpanGroups = new Set();
+		this.liftedPageBreaks = new Set();
 	}
 
 	registerTableLayouts(tableLayouts) {
@@ -169,6 +170,7 @@ class LayoutBuilder {
 			});
 		}
 
+		this.hasPageBreakCallback = typeof pageBreakBeforeFct === 'function';
 		this.breakableBlocks.clear();
 		this.splitRowSpanGroups.clear();
 		let result;
@@ -435,7 +437,10 @@ class LayoutBuilder {
 		const applyMargins = callback => {
 			let margin = node._margin;
 
-			if (node.pageBreak === 'before') {
+			// The whole table row has already moved to the next page.
+			const isPageBreakLifted = this.liftedPageBreaks.delete(node);
+
+			if (node.pageBreak === 'before' && !isPageBreakLifted) {
 				this.writer.moveToNextPage(node.pageOrientation);
 			} else if (node.pageBreak === 'beforeOdd') {
 				this.writer.moveToNextPage(node.pageOrientation);
@@ -1323,21 +1328,26 @@ class LayoutBuilder {
 		const pageTop = context.pageMargins.top + this.writer.repeatables.reduce((height, repeatable) => height + repeatable.height, 0);
 		const backgroundLength = context.backgroundLength[context.page] || 0;
 		if (context.y > pageTop && context.getCurrentPage().items.length > backgroundLength) {
-			const resetColumns = context.inSnakingColumns() && !context.isInNestedNonSnakingGroup();
-			this.writer.moveToNextPage(undefined, resetColumns ? () => {
-				if (tableProcessor) {
-					context.addMargin(-tableProcessor.alignmentOffset, tableProcessor.alignmentOffset);
-				}
-				context.resetSnakingColumnsForNewPage();
-				if (tableProcessor) {
-					tableProcessor.alignTable(context);
-					if (tableProcessor.cleanUpRepeatables) {
-						// Row continuations use the header's origin without resetting columns.
-						this.writer.repeatables[this.writer.repeatables.length - 1].xOffset = context.x;
-					}
-				}
-			} : undefined);
+			this.moveTableToNextPage(tableProcessor);
 		}
+	}
+
+	moveTableToNextPage(tableProcessor, pageOrientation) {
+		const context = this.writer.context();
+		const resetColumns = context.inSnakingColumns() && !context.isInNestedNonSnakingGroup();
+		this.writer.moveToNextPage(pageOrientation, resetColumns ? () => {
+			if (tableProcessor) {
+				context.addMargin(-tableProcessor.alignmentOffset, tableProcessor.alignmentOffset);
+			}
+			context.resetSnakingColumnsForNewPage();
+			if (tableProcessor) {
+				tableProcessor.alignTable(context);
+				if (tableProcessor.cleanUpRepeatables) {
+					// Row continuations use the header's origin without resetting columns.
+					this.writer.repeatables[this.writer.repeatables.length - 1].xOffset = context.x;
+				}
+			}
+		} : undefined);
 	}
 
 	// tables
@@ -1352,7 +1362,13 @@ class LayoutBuilder {
 		}));
 
 		this.nestedLevel++;
-		let processor = new TableProcessor(tableNode, this.breakableBlocks, this.splitRowSpanGroups);
+		let processor = new TableProcessor(tableNode, this.breakableBlocks, this.splitRowSpanGroups, this.liftedPageBreaks);
+		if (this.hasPageBreakCallback) {
+			processor.liftPageBreaks();
+		}
+		if (processor.rowPageBreaks.has(0)) {
+			this.moveTableToNextPage(undefined, processor.rowPageBreaks.get(0).pageOrientation);
+		}
 		if (this.breakableBlocks.has(tableNode.table.body[0]) || this.breakableBlocks.has(tableNode.table)) {
 			this.moveToNextPageIfNeeded();
 		}
@@ -1363,7 +1379,9 @@ class LayoutBuilder {
 		let lastRowHeight = 0;
 
 		for (let i = 0, l = tableNode.table.body.length; i < l; i++) {
-			if (i > 0 && this.breakableBlocks.has(tableNode.table.body[i]) && !tableNode.table.body[i].some(cell => cell._rowSpanCurrentOffset)) {
+			if (i > 0 && processor.rowPageBreaks.has(i)) {
+				this.moveTableToNextPage(processor, processor.rowPageBreaks.get(i).pageOrientation);
+			} else if (i > 0 && this.breakableBlocks.has(tableNode.table.body[i]) && !tableNode.table.body[i].some(cell => cell._rowSpanCurrentOffset)) {
 				const pageBefore = this.writer.context().page;
 				this.moveToNextPageIfNeeded(processor);
 				if (this.writer.context().page !== pageBefore && !processor.headerRows && processor.layout.hLineWhenBroken !== false) {

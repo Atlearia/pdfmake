@@ -667,6 +667,91 @@ describe('Integration test: tables', function () {
 		assert.deepEqual(render(true), render(false));
 	});
 
+	describe('pageBreakBefore in rows that are kept together (#2199)', function () {
+		function render(table, targets, options) {
+			var pages = testHelper.renderPages('A6', {
+				content: ['intro', { table: { widths: ['*', '*'], ...table } }],
+				pageBreakBefore: node => targets.includes(node.text)
+			}, options);
+			return pages.map((page, pageNumber) => getCells(pages, { pageNumber })
+				.map(cell => cell.item.inlines.map(inline => inline.text).join('')));
+		}
+
+		[['Total'], ['300'], ['Total', '300']].forEach(function (targets) {
+			it('moves both cells and repeats the header for a break before ' + targets.join(' and '), function () {
+				var body = [['Unit', 'Rent'], ['A', '100'], ['B', '200'], ['Total', '300']];
+				assert.deepEqual(render({ dontBreakRows: true, headerRows: 1, body }, targets, { unbreakableOverflow: 'error' }), [
+					['intro', 'Unit', 'Rent', 'A', '100', 'B', '200'],
+					['Unit', 'Rent', 'Total', '300']
+				]);
+			});
+		});
+
+		it('moves a stack only for a break at its start', function () {
+			var table = { dontBreakRows: true, body: [['A', '100'], [{ stack: ['Total', 'Note'] }, '300']] };
+			assert.deepEqual(render(structuredClone(table), ['Total']), [['intro', 'A', '100'], ['Total', 'Note', '300']]);
+			assert.deepEqual(render(table, ['Note']), [['intro', 'A', '100'], ['Total', '300'], ['Note']]);
+		});
+
+		it('moves the table for breaks in a header or a row kept with it', function () {
+			var table = { headerRows: 1, keepWithHeaderRows: 1, body: [[{ stack: ['Unit', 'Name'] }, 'Rent'], ['A', '100']] };
+			for (var target of ['Name', '100']) {
+				assert.deepEqual(render(structuredClone(table), [target]), [['intro'], ['Unit', 'Name', 'Rent', 'A', '100']]);
+			}
+		});
+
+		it('moves the outer row for a break in the second header of a nested table', function () {
+			var inner = { table: { headerRows: 2, body: [['A'], ['B'], ['C']] } };
+			var body = [['Unit', 'Rent'], [inner, '300']];
+			assert.deepEqual(render({ dontBreakRows: true, body }, ['B']), [['intro', 'Unit', 'Rent'], ['A', 'B', 'C', '300']]);
+		});
+
+		it('respects page breaks written on individual cells', function () {
+			var body = [['a', 'b', 'c'], [{ text: 'd', pageBreak: 'before' }, 'e', 'f']];
+			assert.deepEqual(render({ widths: ['*', '*', '*'], dontBreakRows: true, body }, ['f']), [
+				['intro', 'a', 'b', 'c', 'e'], ['d', 'f']
+			]);
+		});
+
+		it('still allows a break in a single cell of a breakable first row', function () {
+			assert.deepEqual(render({ body: [['A', '100']] }, ['A']), [['intro', '100'], ['A']]);
+		});
+
+		it('moves a row that continues a row span without changing its height', function () {
+			function getBottom(count) {
+				var span = { text: Array(count).fill('span').join('\n'), rowSpan: 2 };
+				var pages = testHelper.renderPages('A6', {
+					content: [{ table: { dontBreakRows: true, body: [['a0', 'b0', 'c0'], [span, 'b1', 'c1'], ['', 'b2', 'c2']] } }],
+					pageBreakBefore: node => node.text === 'c2'
+				});
+				assert.deepEqual(pages.map((_, pageNumber) => getCells(pages, { pageNumber }).map(node => node.item.inlines[0].text).filter(text => text !== 'span')), [
+					['a0', 'b0', 'c0', 'b1', 'c1'],
+					['b2', 'c2']
+				]);
+				return Math.max(...pages[1].items.filter(node => node.type === 'vector').map(node => node.item.y2));
+			}
+
+			assert.equal(getBottom(3), getBottom(1));
+		});
+
+		[
+			{ name: 'a nested header', cell: { table: { headerRows: 1, body: [['x'], ['y']] } } },
+			{ name: 'more than one page', cell: { stack: Array(40).fill('x') } }
+		].forEach(function ({ name, cell }) {
+			it('draws no borders below the last row on the page left by a row with ' + name, function () {
+				var pages = testHelper.renderPages('A6', {
+					content: ['intro', { table: { dontBreakRows: true, body: [['a0', 'b0'], [cell, 'b1']] } }],
+					pageBreakBefore: node => node.text === 'b1'
+				});
+				var lastLine = getCells(pages, { pageNumber: 0 }).at(-1).item;
+				assert.equal(lastLine.inlines[0].text, 'b0');
+				pages[0].items.filter(node => node.type === 'vector').forEach(function (node) {
+					assert.ok(node.item.y2 <= lastLine.y + lastLine.getHeight() + TABLE_PADDING_Y + TABLE_BORDER_STRENGTH);
+				});
+			});
+		});
+	});
+
 	it('does not insert an extra page when combining headerRows, dontBreakRows and cell pageBreak', function () {
 		var dd = {
 			content: {
